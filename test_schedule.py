@@ -523,6 +523,142 @@ for months in (1, 2, 6, 11):
     check(f"S7.{months}c no sends after the reminder's own end_date",
           len([s for s in _SENT if s[2] == 500]) == len(fired))
 
+# ── offset from a monthly weekday ("3 days after the last Sunday") ──────────
+print("\n" + "=" * 66 + "\nOFFSET — N days before/after a monthly weekday\n" + "=" * 66)
+
+
+def ref_offset_dates(ordinal, weekday, offset, start, end):
+    """Independent: anchor dates for a wide month window, shifted, clipped."""
+    anchors = ref_monthly_weekday_dates(ordinal, weekday,
+                                        date(start.year - 1, 1, 1),
+                                        date(end.year + 1, 12, 31))
+    return [a + timedelta(days=offset) for a in anchors
+            if start <= a + timedelta(days=offset) <= end]
+
+
+# O1. Backward compatibility: a stored reminder with NO offset_days key fires
+# on exactly the same dates as before this feature (and as offset_days=0).
+for ordinal in ("first", "last"):
+    _STORE.clear(); _SENT.clear()
+    start, end = date(2026, 12, 1), date(2027, 12, 31)
+    seed_typed(600, "monthly_weekday", 9, "old", end, ordinal=ordinal, weekday=6)
+    assert "offset_days" not in _STORE["600"]["reminders"][0]
+    run_timeline(start, end)
+    fired = sorted(d for d, h, cid, t in _SENT if cid == 600)
+    check(f"O1.{ordinal} old reminder without offset_days unchanged",
+          fired == ref_monthly_weekday_dates(ordinal, 6, start, end))
+    check(f"O1.{ordinal}b label unchanged for old reminder",
+          bot._schedule_label(_STORE["600"]["reminders"][0])
+          == f"{bot.ORDINAL_LABELS[ordinal]} Sun of the month")
+
+# O2. Every ordinal x weekday x a spread of offsets (incl. ones that spill into
+# the next/previous month) vs the independent calculation.
+for ordinal in ("first", "second", "second_last", "last"):
+    for wd in range(7):
+        for off in (-7, -3, 3, 9):
+            _STORE.clear(); _SENT.clear()
+            start, end = date(2027, 1, 1), date(2028, 3, 31)  # leap Feb 2028
+            seed_typed(700, "monthly_weekday", 12, "off", end,
+                       ordinal=ordinal, weekday=wd, offset_days=off)
+            run_timeline(start, end, hours=(12,))
+            fired = sorted(d for d, h, cid, t in _SENT if cid == 700)
+            expected = ref_offset_dates(ordinal, wd, off, start, end)
+            check(f"O2.{ordinal}.{wd}.{off:+d} offset matches independent calc",
+                  fired == expected,
+                  "" if fired == expected else f"{fired[:3]} vs {expected[:3]}")
+
+# O3. The requested case: 3 days after the last Sunday. Last Sun of Nov 2026
+# is 29 Nov -> fires Wed 2 Dec (spills into the next month); Dec 2026's last
+# Sunday is 27 Dec -> 30 Dec.
+r = {"type": "monthly_weekday", "ordinal": "last", "weekday": 6, "offset_days": 3}
+check("O3 label reads naturally",
+      bot._schedule_label(r) == "3 days after the last Sun of the month",
+      bot._schedule_label(r))
+check("O3b next_occurrence after 28 Nov 2026 is 2 Dec 2026",
+      bot.next_occurrence(r, date(2026, 11, 28)) == date(2026, 12, 2))
+check("O3c ...and the one after that is 30 Dec 2026",
+      bot.next_occurrence(r, date(2026, 12, 2)) == date(2026, 12, 30))
+check("O3d 1 day before label is singular",
+      bot._schedule_label({**r, "offset_days": -1})
+      == "1 day before the last Sun of the month")
+
+
+# O4. End-to-end through the real handlers: buttons + typed "3" + message.
+class _FakeMsg:
+    _next = 1000
+
+    def __init__(self, text, chat):
+        self.text = text
+        self.chat = chat
+        self.message_id = _FakeMsg._next; _FakeMsg._next += 1
+        self.replies = []
+
+    async def reply_text(self, text, reply_markup=None, **kw):
+        self.replies.append(text)
+        m = _FakeMsg(text, self.chat)
+        return m
+
+
+async def type_reply(text, chat_data, chat_id=999):
+    chat = _FakeChat(chat_id)
+    msg = _FakeMsg(text, chat)
+    upd = type("U", (), {"message": msg, "effective_chat": chat,
+                         "effective_user": _FakeUser()})()
+    ctx = _FakeSetupCtx(chat_data)
+
+    async def _del(*a, **k):
+        pass
+    ctx.bot.delete_message = _del
+    await bot.handle_reply(upd, ctx)
+    return msg.replies
+
+
+_STORE.clear()
+_set_now(date(2026, 11, 28), 10)
+cd = {"pending_type": "monthly_weekday", "pending_ordinal": "last"}
+asyncio.run(press("setup:wd:6", cd))
+check("O4 picking the weekday asks about an offset (not the time yet)",
+      cd.get("pending_offset") == 0 and cd.get(bot.AWAIT) is None)
+asyncio.run(press("setup:off:after", cd))
+check("O4b 'Some days after' waits for a number",
+      cd.get(bot.AWAIT) == bot.AWAIT_OFFSET_NEW)
+bad = asyncio.run(type_reply("99", cd))
+check("O4c out-of-range number rejected", cd.get(bot.AWAIT) == bot.AWAIT_OFFSET_NEW
+      and "1 to" in bad[0])
+ok = asyncio.run(type_reply("3", cd))
+check("O4d typed 3 stored as +3 and label shown",
+      cd.get("pending_offset") == 3 and "3 days after the last Sun" in ok[0], ok[0][:60])
+asyncio.run(press("setup:time:9", cd))
+asyncio.run(press("setup:months:inf", cd))
+asyncio.run(type_reply("Uposatha prep", cd))
+saved = _STORE.get("999", {}).get("reminders", [])
+check("O4e saved reminder carries offset_days=3",
+      len(saved) == 1 and saved[0].get("offset_days") == 3, str(saved))
+_SENT.clear()
+run_timeline(date(2026, 11, 28), date(2027, 1, 31), hours=(9,))
+fired = sorted(d for d, h, cid, t in _SENT if cid == 999)
+check("O4f fires on 2 Dec 2026, 30 Dec 2026, 3 Feb 2027 ...",
+      fired[:2] == [date(2026, 12, 2), date(2026, 12, 30)], str(fired))
+
+# O5. "On that day" path saves no offset key at all (data stays identical to
+# reminders made before this feature).
+_STORE.clear()
+cd = {"pending_type": "monthly_weekday", "pending_ordinal": "first"}
+asyncio.run(press("setup:wd:0", cd))
+asyncio.run(press("setup:off:0", cd))
+asyncio.run(press("setup:time:12", cd))
+asyncio.run(press("setup:months:3", cd))
+asyncio.run(type_reply("plain", cd))
+saved = _STORE.get("999", {}).get("reminders", [])
+check("O5 'On that day' stores no offset_days key",
+      len(saved) == 1 and "offset_days" not in saved[0], str(saved))
+
+# O6. Weekly flow is untouched: picking a weekday goes straight to the time.
+cd = {"pending_type": "weekly"}
+asyncio.run(press("setup:wd:2", cd))
+check("O6 weekly weekday pick does not ask about an offset",
+      "pending_offset" not in cd)
+
 print("\n" + "=" * 66)
 if _failures:
     print(f"FAILED: {len(_failures)} check(s): {_failures}")

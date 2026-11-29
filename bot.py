@@ -49,6 +49,8 @@ AWAIT_DAYS_EDIT  = "days_edit"
 AWAIT_MSG_EDIT   = "msg_edit"
 AWAIT_START_NEW  = "start_new"
 AWAIT_START_EDIT = "start_edit"
+AWAIT_OFFSET_NEW  = "offset_new"
+AWAIT_OFFSET_EDIT = "offset_edit"
 
 HOUR_LABELS = {
     9: "9:00 AM", 12: "12:00 PM", 15: "3:00 PM", 18: "6:00 PM", 21: "9:00 PM",
@@ -69,7 +71,12 @@ REMINDER_HEADER = "🙌 REMINDER:"
 PENDING_KEYS = (
     "pending_type", "pending_days", "pending_weekday", "pending_ordinal",
     "pending_start_date", "pending_hour", "pending_end_date",
+    "pending_offset", "pending_offset_dir",
 )
+
+# Monthly-by-weekday reminders can be shifted this many days before/after
+# the chosen weekday (e.g. "3 days after the last Sunday").
+MAX_OFFSET_DAYS = 27
 
 HELP_TEXT = (
     "👋 *Reminder bot*\n\n"
@@ -77,7 +84,7 @@ HELP_TEXT = (
     "You can schedule them:\n"
     "• on specific date(s) of the month, e.g. the 1st and 15th\n"
     "• weekly, on a day of the week\n"
-    "• monthly, on e.g. the first or last Monday\n"
+    "• monthly, on e.g. the first or last Monday — or a few days before/after it\n"
     "• quarterly, every 3 months from a start date\n\n"
     "Every reminder starts with a 🙌 REMINDER: header.\n\n"
     "*Commands*\n"
@@ -200,8 +207,11 @@ def fires_on(r: dict, day: date) -> bool:
     if t == "weekly":
         return day.weekday() == r["weekday"]
     if t == "monthly_weekday":
-        occ = _weekday_occurrences(day.year, day.month, r["weekday"])
-        return day.day == occ[ORDINAL_INDEX[r["ordinal"]]]
+        # Optional shift: fire `offset_days` after (negative = before) the
+        # chosen weekday. Missing on older reminders -> 0, i.e. unchanged.
+        anchor = day - timedelta(days=r.get("offset_days", 0))
+        occ = _weekday_occurrences(anchor.year, anchor.month, r["weekday"])
+        return anchor.day == occ[ORDINAL_INDEX[r["ordinal"]]]
     if t == "quarterly":
         start = date.fromisoformat(r["start_date"])
         if day < start:
@@ -280,7 +290,13 @@ def _schedule_label(r: dict) -> str:
     if t == "weekly":
         return f"Every {WEEKDAY_LABELS[r['weekday']]}"
     if t == "monthly_weekday":
-        return f"{ORDINAL_LABELS[r['ordinal']]} {WEEKDAY_LABELS[r['weekday']]} of the month"
+        base = f"{ORDINAL_LABELS[r['ordinal']]} {WEEKDAY_LABELS[r['weekday']]} of the month"
+        off = r.get("offset_days", 0)
+        if not off:
+            return base
+        n = abs(off)
+        word = "after" if off > 0 else "before"
+        return f"{n} day{'s' if n != 1 else ''} {word} the {base[0].lower()}{base[1:]}"
     if t == "quarterly":
         start = date.fromisoformat(r["start_date"])
         return f"Every 3 months from {start.strftime('%d %b %Y')}"
@@ -311,6 +327,7 @@ def _pending_reminder(chat_data: dict) -> dict:
         "days": chat_data.get("pending_days", []),
         "weekday": chat_data.get("pending_weekday", 0),
         "ordinal": chat_data.get("pending_ordinal", "first"),
+        "offset_days": chat_data.get("pending_offset", 0),
         "start_date": chat_data.get(
             "pending_start_date", datetime.now(SGT).date().isoformat()
         ),
@@ -325,8 +342,7 @@ def _time_back_cb(chat_data: dict) -> str:
     if t == "weekly":
         return "setup:freq:weekly"          # re-shows the weekday picker
     if t == "monthly_weekday":
-        ordinal = chat_data.get("pending_ordinal", "first")
-        return f"setup:ord:{ordinal}"       # re-shows the weekday picker
+        return "setup:back_off"             # re-shows the offset picker
     if t == "quarterly":
         return "setup:back_qdate"
     return "setup:back_days"
@@ -405,6 +421,38 @@ def _ordinal_keyboard(cb_prefix: str, back_cb: str) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton("← Back", callback_data=back_cb)],
     ])
+
+
+def _offset_keyboard(cb_prefix: str, back_cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("On that day", callback_data=f"{cb_prefix}:0")],
+        [
+            InlineKeyboardButton("Some days before", callback_data=f"{cb_prefix}:before"),
+            InlineKeyboardButton("Some days after", callback_data=f"{cb_prefix}:after"),
+        ],
+        [InlineKeyboardButton("← Back", callback_data=back_cb)],
+    ])
+
+
+def _offset_prompt(base_label: str) -> str:
+    return (
+        f"{base_label}\n\n"
+        "Send it on that day, or a few days before or after it?"
+    )
+
+
+def _offset_ask_number(direction: str) -> str:
+    return (
+        f"How many days {direction}? Reply with a number from 1 to {MAX_OFFSET_DAYS}."
+    )
+
+
+def _parse_offset(text: str):
+    try:
+        n = int(text.strip())
+    except ValueError:
+        return None
+    return n if 1 <= n <= MAX_OFFSET_DAYS else None
 
 
 def _time_keyboard(back_cb: str) -> InlineKeyboardMarkup:
@@ -576,6 +624,46 @@ async def setup_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             reply_markup=_weekday_keyboard("setup:wd", "setup:freq:monthly"),
         )
 
+    elif data.startswith("setup:wd:") and context.chat_data.get("pending_type") == "monthly_weekday":
+        context.chat_data["pending_weekday"] = int(data.split(":")[2])
+        context.chat_data["pending_offset"] = 0
+        ordinal = context.chat_data.get("pending_ordinal", "first")
+        label = _schedule_label(_pending_reminder(context.chat_data))
+        await query.edit_message_text(
+            _offset_prompt(label),
+            reply_markup=_offset_keyboard("setup:off", f"setup:ord:{ordinal}"),
+        )
+
+    elif data == "setup:back_off":
+        context.chat_data.pop(AWAIT, None)
+        context.chat_data["pending_offset"] = 0
+        ordinal = context.chat_data.get("pending_ordinal", "first")
+        label = _schedule_label(_pending_reminder(context.chat_data))
+        await query.edit_message_text(
+            _offset_prompt(label),
+            reply_markup=_offset_keyboard("setup:off", f"setup:ord:{ordinal}"),
+        )
+
+    elif data in ("setup:off:before", "setup:off:after"):
+        direction = data.split(":")[2]
+        context.chat_data["pending_offset_dir"] = direction
+        context.chat_data[AWAIT] = AWAIT_OFFSET_NEW
+        await query.edit_message_text(
+            _offset_ask_number(direction),
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("← Back", callback_data="setup:back_off")]]
+            ),
+        )
+
+    elif data == "setup:off:0":
+        context.chat_data["pending_offset"] = 0
+        context.chat_data.pop(AWAIT, None)
+        label = _schedule_label(_pending_reminder(context.chat_data))
+        await query.edit_message_text(
+            f"Schedule: {label}\n\nWhat time should I send the reminder?",
+            reply_markup=_time_keyboard(_time_back_cb(context.chat_data)),
+        )
+
     elif data.startswith("setup:wd:"):
         context.chat_data["pending_weekday"] = int(data.split(":")[2])
         label = _schedule_label(_pending_reminder(context.chat_data))
@@ -745,8 +833,33 @@ async def reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         weekday = int(action.split(":")[1])
         update_reminder(chat_id, rid, weekday=weekday)
         r["weekday"] = weekday
+        if reminder_type(r) == "monthly_weekday":
+            base = _schedule_label({**r, "offset_days": 0})
+            await query.edit_message_text(
+                _offset_prompt(base),
+                reply_markup=_offset_keyboard(f"rem:{rid}:set_off", f"rem:{rid}:view"),
+            )
+            return
         text, keyboard = _reminder_detail(r)
         await query.edit_message_text(text, reply_markup=keyboard)
+
+    elif action == "set_off:0":
+        update_reminder(chat_id, rid, offset_days=0)
+        r["offset_days"] = 0
+        text, keyboard = _reminder_detail(r)
+        await query.edit_message_text(text, reply_markup=keyboard)
+
+    elif action in ("set_off:before", "set_off:after"):
+        direction = action.split(":")[1]
+        context.chat_data[AWAIT] = AWAIT_OFFSET_EDIT
+        context.chat_data["editing_id"] = rid
+        context.chat_data["editing_offset_dir"] = direction
+        await query.edit_message_text(
+            _offset_ask_number(direction),
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("← Back", callback_data=f"rem:{rid}:view")]]
+            ),
+        )
 
     elif action.startswith("set_ord:"):
         ordinal = action.split(":", 1)[1]
@@ -923,6 +1036,25 @@ async def handle_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         _track_setup_message(context, sent.message_id)
 
+    elif awaiting == AWAIT_OFFSET_NEW:
+        _track_setup_message(context, update.message.message_id)
+        n = _parse_offset(text)
+        if n is None:
+            sent = await update.message.reply_text(
+                f"Please send a number from 1 to {MAX_OFFSET_DAYS}."
+            )
+            _track_setup_message(context, sent.message_id)
+            return
+        direction = context.chat_data.get("pending_offset_dir", "after")
+        context.chat_data["pending_offset"] = n if direction == "after" else -n
+        context.chat_data.pop(AWAIT, None)
+        label = _schedule_label(_pending_reminder(context.chat_data))
+        sent = await update.message.reply_text(
+            f"Schedule: {label}\n\nWhat time should I send the reminder?",
+            reply_markup=_time_keyboard(_time_back_cb(context.chat_data)),
+        )
+        _track_setup_message(context, sent.message_id)
+
     elif awaiting == AWAIT_MSG_NEW:
         _track_setup_message(context, update.message.message_id)
         rtype = context.chat_data.get("pending_type", "monthly_date")
@@ -934,6 +1066,9 @@ async def handle_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         elif rtype == "monthly_weekday":
             schedule["ordinal"] = context.chat_data.get("pending_ordinal", "first")
             schedule["weekday"] = context.chat_data.get("pending_weekday", 0)
+            offset = context.chat_data.get("pending_offset", 0)
+            if offset:
+                schedule["offset_days"] = offset
         elif rtype == "quarterly":
             schedule["start_date"] = context.chat_data.get(
                 "pending_start_date", datetime.now(SGT).date().isoformat()
@@ -994,6 +1129,26 @@ async def handle_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(
             f"Start date updated to {start.strftime('%d %b %Y')}, repeating every "
             f"3 months.{_short_month_note([start.day])}",
+            reply_markup=_edit_done_keyboard(rid),
+        )
+
+    elif awaiting == AWAIT_OFFSET_EDIT:
+        n = _parse_offset(text)
+        if n is None:
+            await update.message.reply_text(f"Please send a number from 1 to {MAX_OFFSET_DAYS}.")
+            return
+        rid = context.chat_data.pop("editing_id", None)
+        direction = context.chat_data.pop("editing_offset_dir", "after")
+        context.chat_data.pop(AWAIT, None)
+        offset = n if direction == "after" else -n
+        label = ""
+        if rid is not None:
+            update_reminder(chat_id, rid, offset_days=offset)
+            r = get_reminder_by_id(chat_id, rid)
+            if r:
+                label = _schedule_label(r)
+        await update.message.reply_text(
+            f"Schedule updated: {label}",
             reply_markup=_edit_done_keyboard(rid),
         )
 
