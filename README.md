@@ -18,9 +18,9 @@ Built with [python-telegram-bot](https://python-telegram-bot.org/).
 | Command   | What it does                                             |
 |-----------|---------------------------------------------------------|
 | `/start`  | Intro + how it works                                     |
-| `/help`   | Same as `/start`                                         |
+| `/guide`  | Same as `/start` (old `/help` still works)               |
 | `/setup`  | Create / edit / pause / delete reminders (inline menus)  |
-| `/status` | List reminders with their status and **next fire date**  |
+| `/list`   | List reminders with their status and **next fire date** (old `/status` still works) |
 
 In a group, only admins can create or change reminders. In a 1:1 chat, anyone can.
 

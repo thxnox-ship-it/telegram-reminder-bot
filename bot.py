@@ -89,8 +89,8 @@ HELP_TEXT = (
     "Every reminder starts with a 🙌 REMINDER: header.\n\n"
     "*Commands*\n"
     "• /setup — create or manage reminders\n"
-    "• /status — see your active reminders and when each fires next\n"
-    "• /help — show this message\n\n"
+    "• /list — see your active reminders and when each fires next\n"
+    "• /guide — show this message\n\n"
     "In a group, only admins can create or change reminders."
 )
 
@@ -1164,7 +1164,7 @@ async def handle_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 # ---------------------------------------------------------------------------
-# /start and /help
+# /start and /guide (alias /help)
 # ---------------------------------------------------------------------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1176,7 +1176,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------------------------------------------------------------------------
-# /status
+# /list (alias /status)
 # ---------------------------------------------------------------------------
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1291,17 +1291,18 @@ async def catch_up(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("setup", "Create or manage reminders"),
-        BotCommand("status", "View active reminders"),
-        BotCommand("help", "How to use this bot"),
+        BotCommand("list", "View active reminders"),
+        BotCommand("guide", "How to use this bot"),
     ])
 
 
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
+    # /guide and /list are the public names; /help and /status stay as hidden aliases.
+    app.add_handler(CommandHandler(["guide", "help"], help_cmd))
     app.add_handler(CommandHandler("setup", setup_start))
-    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler(["list", "status"], status))
     app.add_handler(CallbackQueryHandler(setup_callback, pattern=r"^setup:"))
     app.add_handler(CallbackQueryHandler(reminder_callback, pattern=r"^rem:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_reply))
